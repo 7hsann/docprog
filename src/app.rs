@@ -50,12 +50,28 @@ fn rows(
         .collect()
 }
 
+fn editor(default: &str, file: &std::path::Path, line: usize) -> (&'static str, Vec<std::ffi::OsString>) {
+    let mut at = file.as_os_str().to_owned();
+    at.push(format!(":{line}"));
+    match default {
+        "code.desktop" => ("code", vec!["-g".into(), at]),
+        "codium.desktop" => ("codium", vec!["-g".into(), at]),
+        "xed.desktop" | "org.x.editor.desktop" => ("xed", vec![format!("+{line}").into(), file.into()]),
+        _ => ("xdg-open", vec![file.into()]),
+    }
+}
+
 fn open(file: &std::path::Path, line: usize) -> Result<(), String> {
-    let mut child = std::process::Command::new("xed")
-        .arg(format!("+{line}"))
-        .arg(file)
+    let default = std::process::Command::new("xdg-mime")
+        .args(["query", "default", "text/plain"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let (program, args) = editor(default.trim(), file, line);
+    let mut child = std::process::Command::new(program)
+        .args(args)
         .spawn()
-        .map_err(|e| format!("cannot open xed: {e}"))?;
+        .map_err(|e| format!("cannot open {program}: {e}"))?;
     std::thread::spawn(move || child.wait());
     Ok(())
 }
@@ -518,6 +534,11 @@ mod tests {
     fn search_keeps_matching_tables() {
         let section = "## Database\n### users\ncolumns: id\n### logs\ncolumns: at";
         assert_eq!(super::filter_tables(section, "user"), "## Database\n### users\ncolumns: id");
+    }
+    #[test]
+    fn picks_editor_command() {
+        let (program, args) = super::editor("code.desktop", std::path::Path::new("a.rs"), 7);
+        assert_eq!((program, args[1].to_str()), ("code", Some("a.rs:7")));
     }
     #[test]
     fn cuts_function_lines() {

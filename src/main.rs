@@ -10,7 +10,13 @@ use std::{error::Error, fmt::Write, fs};
 const INSTRUCTIONS: &str = "This is a map, not the source. Before writing new code, search the registry for something reusable. If a function may fit, ask the user for that function only, by address. Do not guess what its body does. A `?` marks an uncertain link. Add a `///` line to new functions.";
 
 fn main() -> Result<(), Box<dyn Error>> {
-    eframe::run_native("docprog", Default::default(), Box::new(|cc| {
+    let options = eframe::NativeOptions {
+        viewport: eframe::egui::ViewportBuilder::default()
+            .with_app_id("docprog")
+            .with_icon(eframe::egui::IconData::default()), // empty: use .desktop icon
+        ..Default::default()
+    };
+    eframe::run_native("docprog", options, Box::new(|cc| {
         app::style(&cc.egui_ctx);
         Ok(Box::new(app::App::default()))
     }))?;

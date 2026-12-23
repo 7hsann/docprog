@@ -1,6 +1,6 @@
 [package]
 name = "docprog"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/7hsann/docprog"
@@ -23,7 +23,7 @@ tree-sitter-php = "0.25"
 [package.metadata.deb]
 maintainer = "7hsann <7hsann@gmail.com>"
 section = "devel"
-depends = "$auto, xed, libxkbcommon-x11-0"
+depends = "$auto, xed, xdg-utils, libxkbcommon-x11-0"
 assets = [
     ["target/release/docprog", "usr/bin/", "755"],
     ["assets/docprog.desktop", "usr/share/applications/", "644"],
