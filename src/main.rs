@@ -8,22 +8,26 @@ use std::{error::Error, fmt::Write, fs};
 const INSTRUCTIONS: &str = "This is a map, not the source. Before writing new code, search the registry for something reusable. If a function may fit, ask the user for that function only, by address. Do not guess what its body does. A `?` marks an uncertain link. Add a `///` line to new functions.";
 
 fn main() -> Result<(), Box<dyn Error>> {
-    eframe::run_native("docprog", Default::default(), Box::new(|_| Ok(Box::new(app::App::default()))))?;
+    eframe::run_native("docprog", Default::default(), Box::new(|cc| {
+        app::style(&cc.egui_ctx);
+        Ok(Box::new(app::App::default()))
+    }))?;
     Ok(())
 }
 
 fn watch(
     root: &std::path::Path,
     on: &std::sync::atomic::AtomicBool,
-    mut on_build: impl FnMut(&[links::FileMap]),
+    refresh: &std::sync::atomic::AtomicBool,
+    mut on_build: impl FnMut(&[links::FileMap], std::collections::HashMap<String, links::Info>),
 ) -> Result<(), Box<dyn Error>> {
     let mut last = Vec::new();
     let (tx, rx) = std::sync::mpsc::channel::<notify::Result<notify::Event>>();
     let mut watcher = notify::recommended_watcher(tx)?;
     // shortcut: also watches target/, watch folder by folder if the inotify limit is hit
     notify::Watcher::watch(&mut watcher, root, notify::RecursiveMode::Recursive)?;
-    build(root, &mut last)?;
-    on_build(&last);
+    let info = build(root, &mut last)?;
+    on_build(&last, info);
 
     let mut changed = false;
     loop {
@@ -36,10 +40,11 @@ fn watch(
             }
             // quiet for 500 ms
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                if changed && on.load(std::sync::atomic::Ordering::Relaxed) {
+                let forced = refresh.swap(false, std::sync::atomic::Ordering::Relaxed);
+                if forced || (changed && on.load(std::sync::atomic::Ordering::Relaxed)) {
                     changed = false;
                     match build(root, &mut last) {
-                        Ok(()) => on_build(&last),
+                        Ok(info) => on_build(&last, info),
                         Err(e) => eprintln!("build failed: {e}"),
                     }
                 }
@@ -68,7 +73,7 @@ fn take_stale(last: &mut Vec<links::FileMap>, path: &str) -> Option<links::FileM
     Some(old)
 }
 
-fn build(root: &std::path::Path, last: &mut Vec<links::FileMap>) -> Result<(), Box<dyn Error>> {
+fn build(root: &std::path::Path, last: &mut Vec<links::FileMap>) -> Result<std::collections::HashMap<String, links::Info>, Box<dyn Error>> {
     let mut schema = db::Schema::default();
     let mut files = Vec::new();
     let mut failed = String::new();
@@ -80,17 +85,30 @@ fn build(root: &std::path::Path, last: &mut Vec<links::FileMap>) -> Result<(), B
         .filter_entry(|e| e.file_name() != "target")
         .build();
 
+    // .sql is read even when git skips it, dumps are often in .gitignore
+    let sql_files = ignore::WalkBuilder::new(root)
+        .git_ignore(false)
+        .git_exclude(false)
+        .git_global(false)
+        .sort_by_file_path(|a, b| a.cmp(b))
+        .filter_entry(|e| e.file_name() != "target")
+        .build();
+    for entry in sql_files {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().is_none_or(|e| e != "sql") {
+            continue;
+        }
+        let rel = path.strip_prefix(root)?.display().to_string();
+        match fs::read_to_string(path) {
+            Ok(sql) => schema.add(&rel, &sql),
+            Err(e) => writeln!(failed, "- {rel}: {e}")?,
+        }
+    }
+
     for entry in walker {
         let entry = entry?;
         let path = entry.path();
-        if path.extension().is_some_and(|e| e == "sql") {
-            let rel = path.strip_prefix(root)?.display().to_string();
-            match fs::read_to_string(path) {
-                Ok(sql) => schema.add(&rel, &sql),
-                Err(e) => writeln!(failed, "- {rel}: {e}")?,
-            }
-            continue;
-        }
         if path.extension().is_none_or(|e| e != "rs") {
             continue;
         }
@@ -119,10 +137,11 @@ fn build(root: &std::path::Path, last: &mut Vec<links::FileMap>) -> Result<(), B
     } else {
         serde_json::from_str(&json).map_err(|e| format!("notes.json: {e}"))?
     };
+    let (map, info) = links::render(&files, &notes, &schema);
     let mut out = format!(
         "# Project map\n\n{INSTRUCTIONS}\n\n## Project notes\n{}\n\n{}",
         project.trim(),
-        links::render(&files, &notes, &schema)
+        map,
     );
     if !failed.is_empty() {
         write!(out, "\n## Files not parsed\n{failed}")?;
@@ -140,11 +159,22 @@ fn build(root: &std::path::Path, last: &mut Vec<links::FileMap>) -> Result<(), B
     fs::create_dir_all(&dir)?;
     fs::write(dir.join("CONTEXT.md"), out)?;
     println!("wrote {}", dir.join("CONTEXT.md").display());
-    Ok(())
+    Ok(info)
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reads_gitignored_sql() {
+        let root = std::env::temp_dir().join(format!("docprog-sql-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join(".gitignore"), "a.sql\n").unwrap();
+        std::fs::write(root.join("a.sql"), "CREATE TABLE users (id int);").unwrap();
+        super::build(&root, &mut Vec::new()).unwrap();
+        let map = std::fs::read_to_string(root.join(".docprog/CONTEXT.md")).unwrap();
+        assert!(map.contains("### users"), "{map}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn ignores_own_output() {
         let root = std::path::Path::new("/p/target/app");
