@@ -13,6 +13,7 @@ struct Call {
 pub struct Body {
     calls: Vec<Call>,
     steps: Vec<String>,
+    sql: Vec<String>,
 }
 
 pub struct FileMap {
@@ -76,6 +77,16 @@ impl Body {
 
 impl<'ast> Visit<'ast> for Body {
     // nested items get their own entry
+    // doc comments are strings too, skip them
+    fn visit_attribute(&mut self, _: &'ast syn::Attribute) {}
+    fn visit_lit_str(&mut self, s: &'ast syn::LitStr) {
+        let text = s.value();
+        if crate::db::is_query(&text) {
+            let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            self.steps.push(format!("query: {}", flat.chars().take(60).collect::<String>()));
+            self.sql.push(text);
+        }
+    }
     fn visit_item(&mut self, _: &'ast syn::Item) {}
 
     fn visit_expr_call(&mut self, e: &'ast syn::ExprCall) {
@@ -173,7 +184,7 @@ fn resolve<'a>(call: &Call, caller: &str, fns: &[&'a str]) -> Vec<(&'a str, bool
     hits.into_iter().map(|a| (a, unsure)).collect()
 }
 
-pub fn render(files: &[FileMap]) -> String {
+pub fn render(files: &[FileMap], notes: &std::collections::BTreeMap<String, String>, schema: &crate::db::Schema) -> String {
     let mut file_of: HashMap<&str, usize> = HashMap::new();
     for (i, f) in files.iter().enumerate() {
         for item in f.items.iter().filter(|e| e.kind == "fn") {
@@ -186,11 +197,19 @@ pub fn render(files: &[FileMap]) -> String {
     let mut called_by: HashMap<&str, BTreeSet<String>> = HashMap::new();
     let mut uses = vec![BTreeSet::new(); files.len()];
     let mut used_by = vec![BTreeSet::new(); files.len()];
+    let mut used = std::collections::BTreeMap::<(&str, &str), BTreeSet<&str>>::new();
+    let mut touched: HashMap<&str, BTreeSet<String>> = HashMap::new();
 
     for (i, f) in files.iter().enumerate() {
         for item in f.items.iter().filter(|e| e.kind == "fn") {
             let Some(body) = f.bodies.get(&item.start) else { continue };
             let caller = item.address.as_str();
+            for sql in &body.sql {
+                for (mode, table) in schema.uses(sql) {
+                    used.entry((table, mode)).or_default().insert(caller);
+                    touched.entry(caller).or_default().insert(format!("{mode} {table}"));
+                }
+            }
             for call in &body.calls {
                 let hits = resolve(call, caller, &fns);
                 let single = hits.len() == 1;
@@ -237,6 +256,9 @@ pub fn render(files: &[FileMap]) -> String {
             if !e.why.is_empty() {
                 let _ = write!(registry, " : {}", e.why);
             }
+            if let Some(note) = notes.get(&e.address) {
+                let _ = write!(registry, " (note: {})", note.replace('\n', " "));
+            }
             registry.push('\n');
 
             if e.kind != "fn" {
@@ -245,7 +267,8 @@ pub fn render(files: &[FileMap]) -> String {
             let out = calls.get(e.address.as_str());
             let inc = called_by.get(e.address.as_str());
             let steps = f.bodies.get(&e.start).map_or(&[][..], |b| &b.steps[..]);
-            if out.is_none() && inc.is_none() && steps.is_empty() {
+            let db = touched.get(e.address.as_str());
+            if out.is_none() && inc.is_none() && db.is_none() && steps.is_empty() {
                 continue;
             }
             let _ = writeln!(detail, "\n### {}  ({})", e.address, f.path);
@@ -256,6 +279,10 @@ pub fn render(files: &[FileMap]) -> String {
                 let inc: Vec<&str> = inc.iter().map(String::as_str).collect();
                 let _ = writeln!(detail, "called by: {}", inc.join(", "));
             }
+            if let Some(db) = db {
+                let db: Vec<&str> = db.iter().map(String::as_str).collect();
+                let _ = writeln!(detail, "db: {}", db.join(", "));
+            }
             if !steps.is_empty() {
                 let _ = writeln!(detail, "steps:");
                 for (n, step) in steps.iter().enumerate() {
@@ -265,7 +292,7 @@ pub fn render(files: &[FileMap]) -> String {
         }
     }
 
-    format!("## Files\n{tree}\n## Registry\n{registry}\n## Detail\n{detail}")
+    format!("## Files\n{tree}\n{}\n## Registry\n{registry}\n## Detail\n{detail}", schema.render(&used))
 }
 
 #[cfg(test)]
@@ -277,7 +304,7 @@ mod tests {
         let code = "fn a() { b(); x.go(); }\nfn b() {}\nstruct X;\nimpl X { fn go(&self) {} }";
         let (role, bodies) = bodies(code).unwrap();
         let items = scan::scan_source(code, "m").unwrap();
-        let out = render(&[FileMap { path: "m.rs".into(), role, items, bodies }]);
+        let out = render(&[FileMap { path: "m.rs".into(), role, items, bodies }], &Default::default(), &Default::default());
         assert!(out.contains("calls: m::b, m::X::go ?"), "{out}");
         assert!(out.contains("called by: m::a"), "{out}");
     }

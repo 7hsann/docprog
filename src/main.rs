@@ -1,16 +1,75 @@
+mod app;
+mod db;
 mod links;
 mod scan;
 
-use std::{error::Error, fmt::Write, fs, path::PathBuf};
+use std::{error::Error, fmt::Write, fs};
 
 const INSTRUCTIONS: &str = "This is a map, not the source. Before writing new code, search the registry for something reusable. If a function may fit, ask the user for that function only, by address. Do not guess what its body does. A `?` marks an uncertain link. Add a `///` line to new functions.";
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let root = PathBuf::from(std::env::args().nth(1).ok_or("usage: docprog <project folder>")?);
-    if !root.is_dir() {
-        return Err(format!("not a folder: {}", root.display()).into());
-    }
+    eframe::run_native("docprog", Default::default(), Box::new(|_| Ok(Box::new(app::App::default()))))?;
+    Ok(())
+}
 
+fn watch(
+    root: &std::path::Path,
+    on: &std::sync::atomic::AtomicBool,
+    mut on_build: impl FnMut(&[links::FileMap]),
+) -> Result<(), Box<dyn Error>> {
+    let mut last = Vec::new();
+    let (tx, rx) = std::sync::mpsc::channel::<notify::Result<notify::Event>>();
+    let mut watcher = notify::recommended_watcher(tx)?;
+    // shortcut: also watches target/, watch folder by folder if the inotify limit is hit
+    notify::Watcher::watch(&mut watcher, root, notify::RecursiveMode::Recursive)?;
+    build(root, &mut last)?;
+    on_build(&last);
+
+    let mut changed = false;
+    loop {
+        match rx.recv_timeout(std::time::Duration::from_millis(500)) {
+            // access events come from our own file reads, so they would loop forever
+            Ok(event) => {
+                changed |= event.is_ok_and(|e| {
+                    !e.kind.is_access() && e.paths.iter().any(|p| relevant(root, p))
+                });
+            }
+            // quiet for 500 ms
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if changed && on.load(std::sync::atomic::Ordering::Relaxed) {
+                    changed = false;
+                    match build(root, &mut last) {
+                        Ok(()) => on_build(&last),
+                        Err(e) => eprintln!("build failed: {e}"),
+                    }
+                }
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+const STALE: &str = " [stale: last good copy]";
+
+fn relevant(root: &std::path::Path, path: &std::path::Path) -> bool {
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    if rel == std::path::Path::new(".docprog/NOTES.md") || rel == std::path::Path::new(".docprog/notes.json") {
+        return true;
+    }
+    !rel.iter().any(|p| p == "target" || p == ".git" || p == ".docprog")
+}
+
+fn take_stale(last: &mut Vec<links::FileMap>, path: &str) -> Option<links::FileMap> {
+    let i = last.iter().position(|f| f.path == path)?;
+    let mut old = last.swap_remove(i);
+    if !old.role.ends_with(STALE) {
+        old.role.push_str(STALE);
+    }
+    Some(old)
+}
+
+fn build(root: &std::path::Path, last: &mut Vec<links::FileMap>) -> Result<(), Box<dyn Error>> {
+    let mut schema = db::Schema::default();
     let mut files = Vec::new();
     let mut failed = String::new();
 
@@ -24,6 +83,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     for entry in walker {
         let entry = entry?;
         let path = entry.path();
+        if path.extension().is_some_and(|e| e == "sql") {
+            let rel = path.strip_prefix(root)?.display().to_string();
+            match fs::read_to_string(path) {
+                Ok(sql) => schema.add(&rel, &sql),
+                Err(e) => writeln!(failed, "- {rel}: {e}")?,
+            }
+            continue;
+        }
         if path.extension().is_none_or(|e| e != "rs") {
             continue;
         }
@@ -38,18 +105,53 @@ fn main() -> Result<(), Box<dyn Error>> {
             });
         match parsed {
             Ok(file) => files.push(file),
-            Err(e) => writeln!(failed, "- {}: {e}", rel.display())?,
+            Err(e) => {
+                writeln!(failed, "- {}: {e}", rel.display())?;
+                files.extend(take_stale(last, &rel.display().to_string()));
+            }
         }
     }
 
-    let mut out = format!("# Project map\n\n{INSTRUCTIONS}\n\n{}", links::render(&files));
+    let project = fs::read_to_string(root.join(".docprog/NOTES.md")).unwrap_or_default();
+    let json = fs::read_to_string(root.join(".docprog/notes.json")).unwrap_or_default();
+    let notes: std::collections::BTreeMap<String, String> = if json.trim().is_empty() {
+        Default::default()
+    } else {
+        serde_json::from_str(&json).map_err(|e| format!("notes.json: {e}"))?
+    };
+    let mut out = format!(
+        "# Project map\n\n{INSTRUCTIONS}\n\n## Project notes\n{}\n\n{}",
+        project.trim(),
+        links::render(&files, &notes, &schema)
+    );
     if !failed.is_empty() {
         write!(out, "\n## Files not parsed\n{failed}")?;
     }
-
+    let lost: String = notes
+        .iter()
+        .filter(|(a, _)| !files.iter().flat_map(|f| &f.items).any(|e| &e.address == *a))
+        .map(|(a, n)| format!("- {a}: {n}\n"))
+        .collect();
+    if !lost.is_empty() {
+        write!(out, "\n## Lost notes\n{lost}")?;
+    }
+    *last = files;
     let dir = root.join(".docprog");
     fs::create_dir_all(&dir)?;
     fs::write(dir.join("CONTEXT.md"), out)?;
     println!("wrote {}", dir.join("CONTEXT.md").display());
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn ignores_own_output() {
+        let root = std::path::Path::new("/p/target/app");
+        assert!(super::relevant(root, &root.join("src/a.rs")));
+        assert!(!super::relevant(root, &root.join(".docprog/CONTEXT.md")));
+        assert!(super::relevant(root, &root.join(".docprog/NOTES.md")));
+    }
+}
+
+
