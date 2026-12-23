@@ -2,6 +2,7 @@
 name = "docprog"
 version = "0.1.0"
 edition = "2021"
+description = "Makes a small project map for AI chat"
 
 [dependencies]
 eframe = "0.38"
@@ -13,4 +14,15 @@ serde_json = "1.0.157"
 sqlparser = "0.64"
 syn = { version = "2", features = ["full", "visit"] }
 tree-sitter = "0.27"
+tree-sitter-javascript = "0.25"
 tree-sitter-php = "0.25"
+
+[package.metadata.deb]
+maintainer = "7hsann <7hsann@gmail.com>"
+section = "devel"
+depends = "$auto, xed, libxkbcommon-x11-0"
+assets = [
+    ["target/release/docprog", "usr/bin/", "755"],
+    ["assets/docprog.desktop", "usr/share/applications/", "644"],
+    ["assets/docprog.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
+]

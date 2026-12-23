@@ -12,15 +12,15 @@ pub fn module(rel: &Path) -> String {
 }
 
 #[derive(Default)]
-struct Found {
-    items: Vec<Entry>,
+pub struct Found {
+    pub items: Vec<Entry>,
     // keyed by function start line, 0 is page code
-    bodies: HashMap<usize, Body>,
+    pub bodies: HashMap<usize, Body>,
     page: Option<usize>,
 }
 
 impl Found {
-    fn body(&mut self, function: usize, line: usize) -> &mut Body {
+    pub fn body(&mut self, function: usize, line: usize) -> &mut Body {
         if function == 0 {
             self.page.get_or_insert(line);
         }
@@ -38,7 +38,11 @@ pub fn scan_source(code: &str, module: &str) -> Option<(Vec<Entry>, HashMap<usiz
     }
     let mut found = Found::default();
     walk(tree.root_node(), code, module, 0, &mut found);
+    Some(finish(found, code, module))
+}
 
+// adds the page code entry, keeps steps only for functions over 40 lines
+pub fn finish(mut found: Found, code: &str, module: &str) -> (Vec<Entry>, HashMap<usize, Body>) {
     if let Some(start) = found.page {
         found.items.push(Entry {
             kind: "fn",
@@ -52,7 +56,6 @@ pub fn scan_source(code: &str, module: &str) -> Option<(Vec<Entry>, HashMap<usiz
             found.bodies.insert(start, body);
         }
     }
-    // steps are only for functions over 40 lines
     for item in &found.items {
         if let Some(body) = found.bodies.get_mut(&item.start) {
             if item.end.saturating_sub(item.start) < 40 {
@@ -60,10 +63,10 @@ pub fn scan_source(code: &str, module: &str) -> Option<(Vec<Entry>, HashMap<usiz
             }
         }
     }
-    Some((found.items, found.bodies))
+    (found.items, found.bodies)
 }
 
-fn flat(text: &str) -> String {
+pub fn flat(text: &str) -> String {
     let words: Vec<&str> = text.split_whitespace().collect();
     words.join(" ").chars().take(60).collect()
 }
@@ -156,7 +159,7 @@ fn walk(node: Node, code: &str, owner: &str, mut function: usize, found: &mut Fo
 }
 
 // first text line of the /** */ block above
-fn doc(node: Node, code: &str) -> String {
+pub fn doc(node: Node, code: &str) -> String {
     let Some(comment) = node.prev_named_sibling().filter(|n| n.kind() == "comment") else {
         return String::new();
     };

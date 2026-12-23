@@ -1,5 +1,6 @@
 mod app;
 mod db;
+mod js;
 mod links;
 mod php;
 mod scan;
@@ -115,13 +116,18 @@ fn build(root: &std::path::Path, last: &mut Vec<links::FileMap>) -> Result<std::
             files.push(links::FileMap { path, role: String::new(), items: Vec::new(), bodies: Default::default() });
             continue;
         }
-        if path.extension().is_none_or(|e| e != "rs" && e != "php") {
+        if path.extension().is_none_or(|e| e != "rs" && e != "php" && e != "js") || path.to_string_lossy().ends_with(".min.js") {
             continue;
         }
         let rel = path.strip_prefix(&root)?;
         let parsed = fs::read_to_string(path)
             .map_err(|e| e.to_string())
             .and_then(|code| {
+                if rel.extension().is_some_and(|e| e == "js") {
+                    let (items, bodies) = js::scan_source(&code, &js::module(rel)).ok_or("JavaScript syntax error")?;
+                    let path = rel.display().to_string();
+                    return Ok(links::FileMap { path, role: String::new(), items, bodies });
+                }
                 if rel.extension().is_some_and(|e| e == "php") {
                     let (items, bodies) = php::scan_source(&code, &php::module(rel)).ok_or("PHP syntax error")?;
                     let path = rel.display().to_string();

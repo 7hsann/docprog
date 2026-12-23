@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=docprog
+Comment=Map a project for AI chat
+Exec=docprog
+Icon=docprog
+Terminal=false
+Categories=Development;
+StartupWMClass=docprog
