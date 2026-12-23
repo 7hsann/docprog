@@ -8,6 +8,7 @@ description = "Makes a small project map for AI chat"
 
 [dependencies]
 eframe = "0.38"
+egui-phosphor = "0.15"
 ignore = "0.4"
 notify = "8"
 proc-macro2 = { version = "1", features = ["span-locations"] }

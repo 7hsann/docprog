@@ -109,6 +109,9 @@ const ORANGE: egui::Color32 = egui::Color32::from_rgb(240, 149, 26);
 
 pub fn style(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Dark);
+    let mut fonts = egui::FontDefinitions::default();
+    egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
+    ctx.set_fonts(fonts);
     ctx.all_styles_mut(|s| {
         s.spacing.item_spacing = egui::vec2(8.0, 4.0);
         s.spacing.button_padding = egui::vec2(4.0, 4.0);
@@ -163,6 +166,15 @@ fn filter_tables(section: &str, needle: &str) -> String {
     out
 }
 
+fn icon_button(ui: &mut egui::Ui, enabled: bool, icon: &str, hint: &str, on: bool) -> bool {
+    let text = egui::RichText::new(icon).size(18.0);
+    let text = if on { text.color(ACCENT) } else { text };
+    ui.add_enabled(enabled, egui::Button::new(text))
+        .on_hover_text(hint)
+        .on_disabled_hover_text(hint)
+        .clicked()
+}
+
 impl App {
     fn scan(&mut self, ctx: egui::Context) {
         let Some(root) = rfd::FileDialog::new().pick_folder() else {
@@ -204,8 +216,7 @@ impl eframe::App for App {
         while let Some(update) = self.rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
             match update {
                 Ok(rows) => {
-                    self.builds += 1;
-                    self.status = format!("wrote {}/.docprog/CONTEXT.md (#{})", self.path, self.builds);
+                    self.status.clear();
                     self.rows = rows;
                     let file = std::path::Path::new(&self.path).join(".docprog/CONTEXT.md");
                     let map = read_text(&file).unwrap_or_default();
@@ -217,52 +228,55 @@ impl eframe::App for App {
         let width = ui.available_width();
         let mut next = None;
 
-        egui::Panel::top("title").show_separator_line(false).show(ui, |ui| {
-            ui.add_space(12.0);
-            ui.heading("docprog");
+                egui::Panel::top("title").show_separator_line(false).show(ui, |ui| {
+            use egui_phosphor::regular as icon;
             ui.add_space(8.0);
-        });
-
-        egui::Panel::bottom("footer").show_separator_line(false).show(ui, |ui| {
-            let (label, color) = if self.watch.load(Ordering::Relaxed) {
-                ("Watched", ACCENT)
-            } else {
-                ("Not watched", ui.visuals().weak_text_color())
-            };
-            ui.add_space(4.0);
-            ui.vertical_centered(|ui| {
-                ui.colored_label(color, label);
-                ui.add(egui::Label::new(&self.status).truncate());
-            });
-            ui.add_space(4.0);
-        });
-
-        egui::Panel::left("actions").exact_size(width * 0.2).show(ui, |ui| {
-            ui.add_space(8.0);
-            if ui.button("Scan").clicked() {
-                self.scan(ui.ctx().clone());
-            }
-            let scanned = self.rx.is_some();
-            if ui.add_enabled(scanned, egui::Button::new("Refresh")).clicked() {
-                self.refresh.store(true, Ordering::Relaxed);
-            }
-            let on = self.watch.load(Ordering::Relaxed);
-            let label = if on { "Watch: on" } else { "Watch: off" };
-            let text = egui::RichText::new(label);
-            let text = if on { text.color(ACCENT) } else { text };
-            if ui.add_enabled(scanned, egui::Button::new(text)).clicked() {
-                self.watch.store(!on, Ordering::Relaxed);
-            }
-            if ui.add_enabled(scanned, egui::Button::new("Live notes")).clicked() {
-                let file = std::path::Path::new(&self.path).join(".docprog/NOTES.md");
-                match read_text(&file) {
-                    Ok(text) => self.project = Some(text),
-                    Err(e) => self.status = e,
+            ui.horizontal(|ui| {
+                ui.heading("docprog");
+                ui.add_space(12.0);
+                ui.scope(|ui| {
+                    ui.set_max_width(width * 0.3);
+                    ui.add(egui::Label::new(&self.path).truncate());
+                });
+                let scanned = self.rx.is_some();
+                let on = self.watch.load(Ordering::Relaxed);
+                if icon_button(ui, scanned, icon::NOTE_PENCIL, "Project notes", false) {
+                    let file = std::path::Path::new(&self.path).join(".docprog/NOTES.md");
+                    match read_text(&file) {
+                        Ok(text) => self.project = Some(text),
+                        Err(e) => self.status = e,
+                    }
                 }
+                if icon_button(ui, true, icon::FOLDER_OPEN, "Scan a folder", false) {
+                    self.scan(ui.ctx().clone());
+                }
+                if icon_button(ui, scanned, icon::ARROWS_CLOCKWISE, "Refresh", false) {
+                    self.refresh.store(true, Ordering::Relaxed);
+                }
+                let eye = if on { icon::EYE } else { icon::EYE_SLASH };
+                let hint = if on { "Watch is on" } else { "Watch is off" };
+                if icon_button(ui, scanned, eye, hint, on) {
+                    self.watch.store(!on, Ordering::Relaxed);
+                }
+                let (rect, dot) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+                ui.painter().circle_filled(rect.center(), 4.0, if on { GREEN } else { LINE });
+                dot.on_hover_text(if on { "Live" } else { "Not live" });
+                ui.add_space(12.0);
+                ui.label(icon::MAGNIFYING_GLASS);
+                ui.add_sized(
+                    [ui.available_width(), ui.spacing().interact_size.y],
+                    egui::TextEdit::singleline(&mut self.search)
+                        .hint_text("search functions and tables")
+                        .frame(egui::Frame::NONE)
+                );
+            });
+            if !self.status.is_empty() {
+                ui.colored_label(ui.visuals().error_fg_color, &self.status);
             }
+            ui.add_space(8.0);
         });
 
-        egui::Panel::right("detail").exact_size(width * 0.4).show(ui, |ui| {
+        egui::Panel::right("detail").exact_size(width * 0.7).show(ui, |ui| {
             ui.add_space(8.0);
             let selected = self.selected.as_deref();
             let Some(row) = self.rows.iter().find(|r| Some(r.address.as_str()) == selected) else {
@@ -335,10 +349,6 @@ impl eframe::App for App {
                 return;
             }
             ui.add_space(8.0);
-            if !self.path.is_empty() {
-                ui.add(egui::Label::new(&self.path).truncate());
-                ui.label(format!("{} functions", self.rows.len()));
-            }
             ui.horizontal(|ui| {
                 if tab(ui, !self.show_database, "Functions") {
                     self.show_database = false;
@@ -348,13 +358,6 @@ impl eframe::App for App {
                 }
             });
             ui.add_space(12.0);
-            let hint = if self.show_database { "search table or column" } else { "search function name" };
-            ui.add(
-                egui::TextEdit::singleline(&mut self.search)
-                    .hint_text(hint)
-                    .frame(egui::Frame::NONE)
-                    .desired_width(f32::INFINITY),
-            );
             let needle = self.search.to_lowercase();
             if self.show_database {
                 let text = filter_tables(&self.database, &needle);
