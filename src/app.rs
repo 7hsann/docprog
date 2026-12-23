@@ -8,10 +8,11 @@ struct Row {
     address: String,
     file: String,
     line: usize,
+    end: usize,
     info: crate::links::Info,
 }
 
-type Update = Result<Vec<Row>, String>;
+type Update = Result<(Vec<Row>, String), String>;
 
 #[derive(Default)]
 pub struct App {
@@ -23,7 +24,8 @@ pub struct App {
     builds: usize,
     watch: Arc<AtomicBool>,
     selected: Option<String>,
-    note: String,
+    note: Option<(String, String)>, // function address, note text
+    notice: Option<(String, std::time::Instant)>,
     project: Option<String>,
     database: String,
     show_database: bool,
@@ -41,6 +43,7 @@ fn rows(
                 address: e.address.clone(),
                 file: f.path.clone(),
                 line: e.start,
+                end: e.end,
                 info: info.get(&e.address).cloned().unwrap_or_default(),
             })
         })
@@ -93,6 +96,11 @@ fn save_note(root: &std::path::Path, address: &str, note: &str) -> Result<(), St
     write_text(&root.join(".docprog/notes.json"), &json)
 }
 
+fn cut_lines(text: &str, start: usize, end: usize) -> String {
+    let count = (end + 1).saturating_sub(start);
+    text.lines().skip(start.saturating_sub(1)).take(count).collect::<Vec<_>>().join("\n")
+}
+
 // the map already has this text, so show it instead of passing the schema around
 fn database_section(map: &str) -> &str {
     let start = map.rfind("\n## Database\n").map_or(map.len(), |i| i + 1);
@@ -100,12 +108,12 @@ fn database_section(map: &str) -> &str {
     &rest[..rest.find("\n## Registry\n").unwrap_or(rest.len())]
 }
 
-const ACCENT: egui::Color32 = egui::Color32::from_rgb(30, 144, 255);
+const ACCENT: egui::Color32 = egui::Color32::from_rgb(77, 163, 255);
 const BG: egui::Color32 = egui::Color32::from_rgb(12, 18, 36);
 const LINE: egui::Color32 = egui::Color32::from_rgb(40, 52, 84);
+const ORANGE: egui::Color32 = egui::Color32::from_rgb(240, 165, 60);
 const GREEN: egui::Color32 = egui::Color32::from_rgb(47, 184, 76);
-const PURPLE: egui::Color32 = egui::Color32::from_rgb(154, 76, 232);
-const ORANGE: egui::Color32 = egui::Color32::from_rgb(240, 149, 26);
+
 
 pub fn style(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Dark);
@@ -116,11 +124,13 @@ pub fn style(ctx: &egui::Context) {
         s.spacing.item_spacing = egui::vec2(8.0, 4.0);
         s.spacing.button_padding = egui::vec2(4.0, 4.0);
         s.spacing.interact_size.y = 28.0;
-        s.visuals.hyperlink_color = s.visuals.text_color();
+        s.visuals.panel_fill = BG;
+        s.visuals.window_fill = egui::Color32::from_rgb(20, 28, 52); // popup
+        s.visuals.extreme_bg_color = egui::Color32::from_rgb(7, 11, 24); // code box
+        s.visuals.hyperlink_color = egui::Color32::from_rgb(140, 190, 255);
         s.visuals.selection.bg_fill = ACCENT.gamma_multiply(0.3);
         s.visuals.selection.stroke.color = ACCENT;
-        s.visuals.panel_fill = BG;
-        s.visuals.extreme_bg_color = BG;
+        s.visuals.weak_text_color = Some(egui::Color32::from_rgb(160, 160, 174));
         s.visuals.widgets.noninteractive.bg_stroke.color = LINE;
         let w = &mut s.visuals.widgets;
         for v in [&mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
@@ -128,15 +138,16 @@ pub fn style(ctx: &egui::Context) {
             v.bg_stroke = egui::Stroke::NONE;
         }
         w.hovered.fg_stroke.color = ACCENT;
-        w.active.fg_stroke.color = ACCENT;
+        w.active.fg_stroke.color = egui::Color32::from_rgb(232, 232, 238);
+        w.noninteractive.fg_stroke.color = egui::Color32::from_rgb(232, 232, 238);
     });
 }
 
-fn tab(ui: &mut egui::Ui, active: bool, label: &str) -> bool {
+fn tab(ui: &mut egui::Ui, active: bool, icon: &str, hint: &str) -> bool {
     let visuals = ui.visuals();
-    let color = if active { visuals.strong_text_color() } else { visuals.weak_text_color() };
-    let text = egui::RichText::new(label).color(color);
-    let response = ui.add(egui::Button::new(text).frame(false));
+    let color = if active { ACCENT } else { visuals.weak_text_color() };
+    let text = egui::RichText::new(icon).size(16.0).color(color);
+    let response = ui.add(egui::Button::new(text).frame(false)).on_hover_text(hint);
     if active {
         let line = egui::Stroke::new(2.0, ACCENT);
         ui.painter().hline(response.rect.x_range(), response.rect.bottom(), line);
@@ -167,7 +178,7 @@ fn filter_tables(section: &str, needle: &str) -> String {
 }
 
 fn icon_button(ui: &mut egui::Ui, enabled: bool, icon: &str, hint: &str, on: bool) -> bool {
-    let text = egui::RichText::new(icon).size(18.0);
+    let text = egui::RichText::new(icon).size(16.0);
     let text = if on { text.color(ACCENT) } else { text };
     ui.add_enabled(enabled, egui::Button::new(text))
         .on_hover_text(hint)
@@ -176,6 +187,74 @@ fn icon_button(ui: &mut egui::Ui, enabled: bool, icon: &str, hint: &str, on: boo
 }
 
 impl App {
+    fn list(&mut self, ui: &mut egui::Ui, next: &mut Option<String>) {
+        use egui_phosphor::regular as icon;
+        let tables = self.database.matches("\n### ").count();
+        let mut all = None;
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.weak(format!("{} {}   {} {}", icon::FUNCTION, self.rows.len(), icon::DATABASE, tables))
+                .on_hover_text("Total functions and tables");
+            if icon_button(ui, true, icon::ARROWS_OUT_LINE_VERTICAL, "Expand all", false) {
+                all = Some(true);
+            }
+            if icon_button(ui, true, icon::ARROWS_IN_LINE_VERTICAL, "Collapse all", false) {
+                all = Some(false);
+            }
+        });
+        ui.horizontal(|ui| {
+            if tab(ui, !self.show_database, icon::FUNCTION, "Functions") {
+                self.show_database = false;
+            }
+            if tab(ui, self.show_database, icon::DATABASE, "Database") {
+                self.show_database = true;
+            }
+        });
+        ui.add_space(12.0);
+        let needle = self.search.to_lowercase();
+        // searching opens every group
+        let open = if needle.is_empty() { all } else { Some(true) };
+        egui::ScrollArea::vertical()
+            .id_salt(self.show_database)
+            .auto_shrink(false)
+            .show(ui, |ui| {
+                if self.show_database {
+                    let text = filter_tables(&self.database, &needle);
+                    let mut blocks = text.split("\n### ");
+                    ui.weak(blocks.next().unwrap_or_default().trim_start_matches("## Database\n"));
+                    for block in blocks {
+                        let (name, body) = block.split_once('\n').unwrap_or((block, ""));
+                        egui::CollapsingHeader::new(name)
+                            .id_salt((name, needle.is_empty()))
+                            .open(open)
+                            .show(ui, |ui| ui.monospace(body.trim_end()));
+                    }
+                    return;
+                }
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                let shown: Vec<&Row> = self
+                    .rows
+                    .iter()
+                    .filter(|r| r.address.to_lowercase().contains(&needle))
+                    .collect();
+                for group in shown.chunk_by(|a, b| a.file == b.file) {
+                    let file = &group[0].file;
+                    egui::CollapsingHeader::new(format!("{file}  ({})", group.len()))
+                        .id_salt((file, needle.is_empty()))
+                        .open(open)
+                        .show(ui, |ui| {
+                            for row in group {
+                                let on = self.selected.as_ref() == Some(&row.address);
+                                let short = row.address.rsplit("::").next().unwrap_or(&row.address);
+                                let name = name_job(ui, short, on);
+                                if ui.add(egui::Button::new(name)).on_hover_text(&row.address).clicked() {
+                                    *next = Some(row.address.clone());
+                                }
+                            }
+                        });
+                }
+            });
+    }
     fn scan(&mut self, ctx: egui::Context) {
         let Some(root) = rfd::FileDialog::new().pick_folder() else {
             return;
@@ -191,6 +270,7 @@ impl App {
         self.rows.clear();
         self.selected = None;
         self.project = None;
+        self.note = None;
         self.database.clear();
         self.path = root.display().to_string();
         self.builds = 0;
@@ -198,8 +278,8 @@ impl App {
         std::thread::spawn(move || {
             let run = || -> Result<(), Box<dyn std::error::Error>> {
                 let root = std::fs::canonicalize(&root)?;
-                crate::watch(&root, &watch, &refresh, |files, info| {
-                    tx.send(Ok(rows(files, &info))).ok();
+                crate::watch(&root, &watch, &refresh, |files, info, names| {
+                    tx.send(Ok((rows(files, &info), names))).ok();
                     ctx.request_repaint();
                 })
             };
@@ -215,7 +295,10 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         while let Some(update) = self.rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
             match update {
-                Ok(rows) => {
+                Ok((rows, names)) => {
+                    if !names.is_empty() {
+                        self.notice = Some((names, std::time::Instant::now()));
+                    }
                     self.status.clear();
                     self.rows = rows;
                     let file = std::path::Path::new(&self.path).join(".docprog/CONTEXT.md");
@@ -240,15 +323,16 @@ impl eframe::App for App {
                 });
                 let scanned = self.rx.is_some();
                 let on = self.watch.load(Ordering::Relaxed);
+                if icon_button(ui, true, icon::FOLDER_OPEN, "Scan a folder", false) {
+                    self.scan(ui.ctx().clone());
+                }
                 if icon_button(ui, scanned, icon::NOTE_PENCIL, "Project notes", false) {
+                    self.note = None;   // <-- add only this line
                     let file = std::path::Path::new(&self.path).join(".docprog/NOTES.md");
                     match read_text(&file) {
                         Ok(text) => self.project = Some(text),
                         Err(e) => self.status = e,
                     }
-                }
-                if icon_button(ui, true, icon::FOLDER_OPEN, "Scan a folder", false) {
-                    self.scan(ui.ctx().clone());
                 }
                 if icon_button(ui, scanned, icon::ARROWS_CLOCKWISE, "Refresh", false) {
                     self.refresh.store(true, Ordering::Relaxed);
@@ -261,14 +345,37 @@ impl eframe::App for App {
                 let (rect, dot) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
                 ui.painter().circle_filled(rect.center(), 4.0, if on { GREEN } else { LINE });
                 dot.on_hover_text(if on { "Live" } else { "Not live" });
+                self.notice.take_if(|n| n.1.elapsed().as_secs() >= 5);
+                let mut close = false;
+                if let Some((names, _)) = &self.notice {
+                    egui::Area::new(egui::Id::unique("notice"))
+                        .order(egui::Order::Foreground)
+                        .fixed_pos(rect.left_bottom() + egui::vec2(-32.0, 12.0))
+                        .show(ui.ctx(), |ui| {
+                            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(names.as_str());
+                                    close = icon_button(ui, true, egui_phosphor::regular::X, "Close", false);
+                                });
+                            });
+                        });
+                    ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+                }
+                if close {
+                    self.notice = None;
+                }
                 ui.add_space(12.0);
-                ui.label(icon::MAGNIFYING_GLASS);
+                ui.label(egui::RichText::new(icon::MAGNIFYING_GLASS).size(16.0));
                 ui.add_sized(
-                    [ui.available_width(), ui.spacing().interact_size.y],
+                    [ui.available_width() - 32.0, ui.spacing().interact_size.y],
                     egui::TextEdit::singleline(&mut self.search)
                         .hint_text("search functions and tables")
                         .frame(egui::Frame::NONE)
+                        .align(egui::Align2::LEFT_CENTER)
                 );
+                if !self.search.is_empty() && icon_button(ui, true, icon::X, "Clear search", false) {
+                    self.search.clear();
+                }
             });
             if !self.status.is_empty() {
                 ui.colored_label(ui.visuals().error_fg_color, &self.status);
@@ -277,23 +384,64 @@ impl eframe::App for App {
         });
 
         egui::Panel::right("detail").exact_size(width * 0.7).show(ui, |ui| {
+            use egui_phosphor::regular as icon;
             ui.add_space(8.0);
             let selected = self.selected.as_deref();
             let Some(row) = self.rows.iter().find(|r| Some(r.address.as_str()) == selected) else {
                 return;
             };
-            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                ui.strong(&row.address);
-                ui.label(format!("{}:{}", row.file, row.line));
-                if ui.button(egui::RichText::new("Open").color(ACCENT)).clicked() {
-                    let file = std::path::Path::new(&self.path).join(&row.file);
-                    if let Err(e) = open(&file, row.line) {
-                        self.status = e;
+            let root = std::path::Path::new(&self.path);
+            let file = root.join(&row.file);
+            let (module, name) = row.address.rsplit_once("::").unwrap_or(("", &row.address));
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if icon_button(ui, true, icon::ARROW_SQUARE_OUT, "Open in editor", false) {
+                        if let Err(e) = open(&file, row.line) {
+                            self.status = e;
+                        }
                     }
-                }
-                for (title, color, list) in [("calls", ACCENT, &row.info.calls), ("called by", GREEN, &row.info.called_by)] {
+                    if icon_button(ui, true, icon::NOTE, "Function note", false) {
+                        match read_notes(root) {
+                            Ok(notes) => {
+                                let text = notes.get(&row.address).cloned().unwrap_or_default();
+                                self.note = Some((row.address.clone(), text));
+                            }
+                            Err(e) => self.status = e,
+                        }
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(egui::RichText::new(name).size(18.0).strong()).truncate());
+                    });
+                });
+            });
+            ui.label(egui::RichText::new(format!("{}:{}", row.file, row.line)).size(13.0).weak());
+            ui.label(egui::RichText::new(module).size(13.0).weak());
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                ui.add_space(12.0);
+                let code = std::fs::read_to_string(&file)
+                    .map(|text| cut_lines(&text, row.line, row.end))
+                    .unwrap_or_else(|e| e.to_string());
+                let changed = |p: &std::path::Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+                ui.horizontal(|ui| {
+                    if icon_button(ui, true, icon::COPY, "Copy code", false) {
+                        ui.ctx().copy_text(code.clone());
+                    }
+                    if changed(&file) > changed(&root.join(".docprog/CONTEXT.md")) {
+                        ui.colored_label(ui.visuals().error_fg_color, icon::WARNING)
+                            .on_hover_text("File changed. Refresh first, lines may be wrong");
+                    }
+                });
+                ui.add(
+                    egui::TextEdit::multiline(&mut code.as_str())
+                        .code_editor()
+                        .desired_width(f32::INFINITY),
+                );
+                for (mark, color, hint, list) in [
+                    (icon::ARROW_RIGHT, ACCENT, "Calls", &row.info.calls),
+                    (icon::ARROW_LEFT, GREEN, "Called by", &row.info.called_by),
+                ] {
                     ui.add_space(12.0);
-                    ui.colored_label(color, title);
+                    ui.colored_label(color, mark).on_hover_text(hint);
                     for item in list {
                         if ui.link(item).clicked() {
                             next = Some(item.trim_end_matches(" ?").to_string());
@@ -301,40 +449,47 @@ impl eframe::App for App {
                     }
                 }
                 ui.add_space(12.0);
-                ui.colored_label(ORANGE, "database");
+                ui.colored_label(ORANGE, icon::DATABASE).on_hover_text("Database");
                 for item in &row.info.db {
                     ui.label(item);
                 }
-                ui.add_space(12.0);
-                ui.colored_label(PURPLE, "note");
-                ui.add(
-                    egui::TextEdit::multiline(&mut self.note)
-                        .hint_text("write a note")
-                        .desired_width(f32::INFINITY)
-                        .frame(egui::Frame::NONE.fill(LINE.gamma_multiply(0.4)).inner_margin(8)),
-                );
-                if ui.button("Save note").clicked() {
-                    match save_note(std::path::Path::new(&self.path), &row.address, &self.note) {
-                        Ok(()) => self.refresh.store(true, Ordering::Relaxed),
-                        Err(e) => self.status = e,
-                    }
-                }
+                ui.add_space(24.0);
             });
         });
 
         // takes what is left, about 40%
         egui::CentralPanel::default().show(ui, |ui| {
-                        if let Some(text) = &mut self.project {
+            use egui_phosphor::regular as icon;
+            if let Some((address, text)) = &mut self.note {
                 ui.add_space(12.0);
-                ui.colored_label(PURPLE, "project notes");
-                ui.add(
-                    egui::TextEdit::multiline(text)
-                        .hint_text("write a note")
-                        .desired_width(f32::INFINITY)
-                        .frame(egui::Frame::NONE.fill(LINE.gamma_multiply(0.4)).inner_margin(8)),
-                );
+                ui.weak(address.as_str());
+                ui.add(egui::TextEdit::multiline(text).hint_text("write a note").desired_width(f32::INFINITY));
                 let (save, close) = ui
-                    .horizontal(|ui| (ui.button("Save note").clicked(), ui.button("Close").clicked()))
+                    .horizontal(|ui| (
+                        icon_button(ui, true, icon::FLOPPY_DISK, "Save note", false),
+                        icon_button(ui, true, icon::X, "Close", false),
+                    ))
+                    .inner;
+                if save {
+                    match save_note(std::path::Path::new(&self.path), address, text) {
+                        Ok(()) => self.refresh.store(true, Ordering::Relaxed),
+                        Err(e) => self.status = e,
+                    }
+                }
+                if close {
+                    self.note = None;
+                }
+                return;
+            }
+            if let Some(text) = &mut self.project {
+                ui.add_space(12.0);
+                ui.weak("project notes");
+                ui.add(egui::TextEdit::multiline(text).hint_text("write a note").desired_width(f32::INFINITY));
+                let (save, close) = ui
+                    .horizontal(|ui| (
+                        icon_button(ui, true, icon::FLOPPY_DISK, "Save note", false),
+                        icon_button(ui, true, icon::X, "Close", false),
+                    ))
                     .inner;
                 if save {
                     let file = std::path::Path::new(&self.path).join(".docprog/NOTES.md");
@@ -348,50 +503,10 @@ impl eframe::App for App {
                 }
                 return;
             }
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if tab(ui, !self.show_database, "Functions") {
-                    self.show_database = false;
-                }
-                if tab(ui, self.show_database, "Database") {
-                    self.show_database = true;
-                }
-            });
-            ui.add_space(12.0);
-            let needle = self.search.to_lowercase();
-            if self.show_database {
-                let text = filter_tables(&self.database, &needle);
-                egui::ScrollArea::both()
-                    .auto_shrink(false)
-                    .show(ui, |ui| ui.monospace(text));
-                return;
-            }
-            let shown: Vec<&Row> = self
-                .rows
-                .iter()
-                .filter(|r| r.address.to_lowercase().contains(&needle))
-                .collect();
-            let height = ui.spacing().interact_size.y;
-            egui::ScrollArea::vertical()
-                .auto_shrink(false)
-                .show_rows(ui, height, shown.len(), |ui, range| {
-                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                    for row in &shown[range] {
-                        let on = self.selected.as_ref() == Some(&row.address);
-                        let name = name_job(ui, &row.address, on);
-                        if ui.add(egui::Button::new(name)).clicked() {
-                            next = Some(row.address.clone());
-                        }
-                    }
-                });
+            self.list(ui, &mut next);
         });
 
         if let Some(address) = next {
-            self.note.clear();
-            match read_notes(std::path::Path::new(&self.path)) {
-                Ok(notes) => self.note = notes.get(&address).cloned().unwrap_or_default(),
-                Err(e) => self.status = e,
-            }
             self.selected = Some(address);
         }
     }
@@ -403,6 +518,10 @@ mod tests {
     fn search_keeps_matching_tables() {
         let section = "## Database\n### users\ncolumns: id\n### logs\ncolumns: at";
         assert_eq!(super::filter_tables(section, "user"), "## Database\n### users\ncolumns: id");
+    }
+    #[test]
+    fn cuts_function_lines() {
+        assert_eq!(super::cut_lines("a\nb\nc\nd", 2, 3), "b\nc");
     }
     #[test]
     fn cuts_out_database_section() {

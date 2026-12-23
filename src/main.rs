@@ -21,7 +21,7 @@ fn watch(
     root: &std::path::Path,
     on: &std::sync::atomic::AtomicBool,
     refresh: &std::sync::atomic::AtomicBool,
-    mut on_build: impl FnMut(&[links::FileMap], std::collections::HashMap<String, links::Info>),
+    mut on_build: impl FnMut(&[links::FileMap], std::collections::HashMap<String, links::Info>, String),
 ) -> Result<(), Box<dyn Error>> {
     let mut last = Vec::new();
     let (tx, rx) = std::sync::mpsc::channel::<notify::Result<notify::Event>>();
@@ -29,16 +29,22 @@ fn watch(
     // shortcut: also watches target/, watch folder by folder if the inotify limit is hit
     notify::Watcher::watch(&mut watcher, root, notify::RecursiveMode::Recursive)?;
     let info = build(root, &mut last)?;
-    on_build(&last, info);
+    on_build(&last, info, String::new());
+    let mut names = std::collections::BTreeSet::new();
 
     let mut changed = false;
     loop {
         match rx.recv_timeout(std::time::Duration::from_millis(500)) {
             // access events come from our own file reads, so they would loop forever
             Ok(event) => {
-                changed |= event.is_ok_and(|e| {
-                    !e.kind.is_access() && e.paths.iter().any(|p| relevant(root, p))
-                });
+                if let Ok(e) = event {
+                    if !e.kind.is_access() {
+                        for p in e.paths.iter().filter(|p| relevant(root, p)) {
+                            changed = true;
+                            names.insert(p.strip_prefix(root).unwrap_or(p).display().to_string());
+                        }
+                    }
+                }
             }
             // quiet for 500 ms
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
@@ -46,7 +52,11 @@ fn watch(
                 if forced || (changed && on.load(std::sync::atomic::Ordering::Relaxed)) {
                     changed = false;
                     match build(root, &mut last) {
-                        Ok(info) => on_build(&last, info),
+                        Ok(info) => {
+                            let list: Vec<String> = std::mem::take(&mut names).into_iter().take(5).collect();
+                            let watching = on.load(std::sync::atomic::Ordering::Relaxed);
+                            on_build(&last, info, if watching { list.join("\n") } else { String::new() });
+                        }
                         Err(e) => eprintln!("build failed: {e}"),
                     }
                 }
