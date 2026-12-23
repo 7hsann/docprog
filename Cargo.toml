@@ -2,6 +2,8 @@
 name = "docprog"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
+repository = "https://github.com/7hsann/docprog"
 description = "Makes a small project map for AI chat"
 
 [dependencies]
