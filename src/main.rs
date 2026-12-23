@@ -1,6 +1,7 @@
 mod app;
 mod db;
 mod links;
+mod php;
 mod scan;
 
 use std::{error::Error, fmt::Write, fs};
@@ -82,7 +83,7 @@ fn build(root: &std::path::Path, last: &mut Vec<links::FileMap>) -> Result<std::
     let walker = ignore::WalkBuilder::new(&root)
         .require_git(false)
         .sort_by_file_path(|a, b| a.cmp(b))
-        .filter_entry(|e| e.file_name() != "target")
+        .filter_entry(|e| !["target", "vendor", "node_modules"].iter().any(|d| e.file_name() == *d))
         .build();
 
     // .sql is read even when git skips it, dumps are often in .gitignore
@@ -109,13 +110,23 @@ fn build(root: &std::path::Path, last: &mut Vec<links::FileMap>) -> Result<std::
     for entry in walker {
         let entry = entry?;
         let path = entry.path();
-        if path.extension().is_none_or(|e| e != "rs") {
+        if path.extension().is_some_and(|e| e == "html" || e == "css") {
+            let path = path.strip_prefix(root)?.display().to_string();
+            files.push(links::FileMap { path, role: String::new(), items: Vec::new(), bodies: Default::default() });
+            continue;
+        }
+        if path.extension().is_none_or(|e| e != "rs" && e != "php") {
             continue;
         }
         let rel = path.strip_prefix(&root)?;
         let parsed = fs::read_to_string(path)
             .map_err(|e| e.to_string())
             .and_then(|code| {
+                if rel.extension().is_some_and(|e| e == "php") {
+                    let (items, bodies) = php::scan_source(&code, &php::module(rel)).ok_or("PHP syntax error")?;
+                    let path = rel.display().to_string();
+                    return Ok(links::FileMap { path, role: String::new(), items, bodies });
+                }
                 let items = scan::scan_source(&code, &scan::module_path(rel))
                     .map_err(|e| e.to_string())?;
                 let (role, bodies) = links::bodies(&code).map_err(|e| e.to_string())?;

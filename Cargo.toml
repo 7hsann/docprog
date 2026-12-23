@@ -12,3 +12,5 @@ rfd = "0.18"
 serde_json = "1.0.157"
 sqlparser = "0.64"
 syn = { version = "2", features = ["full", "visit"] }
+tree-sitter = "0.27"
+tree-sitter-php = "0.25"

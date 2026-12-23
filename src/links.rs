@@ -12,8 +12,8 @@ struct Call {
 #[derive(Default)]
 pub struct Body {
     calls: Vec<Call>,
-    steps: Vec<String>,
-    sql: Vec<String>,
+    pub steps: Vec<String>,
+    pub sql: Vec<String>,
 }
 
 #[derive(Clone, Default)]
@@ -76,7 +76,7 @@ fn short(span: proc_macro2::Span) -> String {
 }
 
 impl Body {
-    fn call(&mut self, name: String, qualifier: Option<String>, method: bool) {
+    pub fn call(&mut self, name: String, qualifier: Option<String>, method: bool) {
         self.steps.push(format!("{name}()"));
         self.calls.push(Call { name, qualifier, method });
     }
@@ -194,7 +194,7 @@ fn resolve<'a>(call: &Call, caller: &str, fns: &[&'a str]) -> Vec<(&'a str, bool
 pub fn render(files: &[FileMap], notes: &std::collections::BTreeMap<String, String>, schema: &crate::db::Schema) -> (String, HashMap<String, Info>) {
     let mut file_of: HashMap<&str, usize> = HashMap::new();
     for (i, f) in files.iter().enumerate() {
-        for item in f.items.iter().filter(|e| e.kind == "fn") {
+        for item in f.items.iter().filter(|e| e.kind == "fn" && e.sig != "(page code)") {
             file_of.insert(&item.address, i);
         }
     }
@@ -218,7 +218,9 @@ pub fn render(files: &[FileMap], notes: &std::collections::BTreeMap<String, Stri
                 }
             }
             for call in &body.calls {
-                let hits = resolve(call, caller, &fns);
+                let mut hits = resolve(call, caller, &fns);
+                let language = |path: &str| path.rsplit('.').next().map(str::to_owned);
+                hits.retain(|(t, _)| language(&files[file_of[*t]].path) == language(&f.path));
                 let single = hits.len() == 1;
                 for (target, unsure) in hits {
                     let mark = if unsure { " ?" } else { "" };
