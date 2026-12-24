@@ -29,6 +29,7 @@ pub struct App {
     project: Option<String>,
     database: String,
     paste: Option<String>, // pasted AI reply
+    update: Arc<std::sync::Mutex<(bool, String)>>, // is new, hover text
     show_database: bool,
     refresh: Arc<AtomicBool>,
 }
@@ -131,6 +132,30 @@ fn wanted<'a>(reply: &str, known: &[&'a str]) -> Vec<&'a str> {
         }
     }
     out
+}
+
+fn newer(latest: &str, current: &str) -> bool {
+    let nums = |v: &str| v.trim_start_matches('v').split('.').map(|n| n.parse().unwrap_or(0)).collect::<Vec<u32>>();
+    nums(latest) > nums(current)
+}
+
+fn check_update(state: Arc<std::sync::Mutex<(bool, String)>>, ctx: egui::Context) {
+    *state.lock().unwrap() = (false, "Checking for update".into());
+    std::thread::spawn(move || {
+        let json = std::process::Command::new("curl")
+            .args(["-sfL", "--max-time", "10", "https://api.github.com/repos/7hsann/docprog/releases/latest"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok());
+        let current = env!("CARGO_PKG_VERSION");
+        *state.lock().unwrap() = match json.as_ref().and_then(|j| j["tag_name"].as_str()) {
+            Some(tag) if newer(tag, current) => (true, format!("New version {tag}. Click to download")),
+            Some(_) => (false, format!("Up to date ({current}). Click to check again")),
+            None => (false, "Update check failed. Click to retry".into()),
+        };
+        ctx.request_repaint();
+    });
 }
 
 // the map already has this text, so show it instead of passing the schema around
@@ -388,6 +413,20 @@ impl eframe::App for App {
                 if icon_button(ui, scanned, eye, hint, on) {
                     self.watch.store(!on, Ordering::Relaxed);
                 }
+                let (new, hint) = self.update.lock().unwrap().clone();
+                if hint.is_empty() {
+                    check_update(self.update.clone(), ui.ctx().clone());
+                }
+                if icon_button(ui, true, icon::DOWNLOAD_SIMPLE, &hint, new) {
+                    if new {
+                        let page = "https://github.com/7hsann/docprog/releases/latest";
+                        if let Err(e) = std::process::Command::new("xdg-open").arg(page).spawn() {
+                            self.status = e.to_string();
+                        }
+                    } else {
+                        check_update(self.update.clone(), ui.ctx().clone());
+                    }
+                }
                 let (rect, dot) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
                 ui.painter().circle_filled(rect.center(), 4.0, if on { GREEN } else { LINE });
                 dot.on_hover_text(if on { "Live" } else { "Not live" });
@@ -627,6 +666,11 @@ mod tests {
     fn finds_wanted_functions() {
         let found = super::wanted("Send `main` and a::b. add more", &["main", "a::b", "x::add"]);
         assert_eq!(found, ["main", "a::b"]);
+    }
+    #[test]
+    fn compares_versions() {
+        assert!(super::newer("v0.1.10", "0.1.9"));
+        assert!(!super::newer("v0.2.0", "0.2.0"));
     }
     #[test]
     fn cuts_function_lines() {
