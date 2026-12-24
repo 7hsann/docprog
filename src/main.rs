@@ -13,7 +13,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_app_id("docprog")
-            .with_icon(eframe::egui::IconData::default()), // empty: use .desktop icon
+            .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/docprog.png"))?),
         ..Default::default()
     };
     eframe::run_native("docprog", options, Box::new(|cc| {

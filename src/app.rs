@@ -28,6 +28,7 @@ pub struct App {
     notice: Option<(String, std::time::Instant)>,
     project: Option<String>,
     database: String,
+    paste: Option<String>, // pasted AI reply
     show_database: bool,
     refresh: Arc<AtomicBool>,
 }
@@ -115,6 +116,21 @@ fn save_note(root: &std::path::Path, address: &str, note: &str) -> Result<(), St
 fn cut_lines(text: &str, start: usize, end: usize) -> String {
     let count = (end + 1).saturating_sub(start);
     text.lines().skip(start.saturating_sub(1)).take(count).collect::<Vec<_>>().join("\n")
+}
+
+fn wanted<'a>(reply: &str, known: &[&'a str]) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    for word in reply.split(|c: char| c.is_whitespace() || ",;()[]{}<>\"'*".contains(c)) {
+        let word = word.trim_end_matches(['.', ':', '?', '!']);
+        let quoted = word.starts_with('`');
+        let word = word.trim_matches('`').trim_end_matches(['.', ':']);
+        let Some(&hit) = known.iter().find(|a| **a == word) else { continue };
+        // a plain word like "main" counts only in backticks
+        if (quoted || hit.contains("::")) && !out.contains(&hit) {
+            out.push(hit);
+        }
+    }
+    out
 }
 
 // the map already has this text, so show it instead of passing the schema around
@@ -216,6 +232,13 @@ impl App {
             }
             if icon_button(ui, true, icon::ARROWS_IN_LINE_VERTICAL, "Collapse all", false) {
                 all = Some(false);
+            }
+            if self.rx.is_some() {
+                let map = std::path::Path::new(&self.path).join(".docprog/CONTEXT.md");
+                if let Ok(m) = std::fs::metadata(map) {
+                    ui.weak(format!("{} {} KB", icon::FILE_TEXT, m.len().div_ceil(1024)))
+                        .on_hover_text(format!("CONTEXT.md size, about {} tokens", m.len() / 4));
+                }
             }
         });
         ui.horizontal(|ui| {
@@ -343,12 +366,19 @@ impl eframe::App for App {
                     self.scan(ui.ctx().clone());
                 }
                 if icon_button(ui, scanned, icon::NOTE_PENCIL, "Project notes", false) {
+                    self.paste = None;
                     self.note = None;   // <-- add only this line
                     let file = std::path::Path::new(&self.path).join(".docprog/NOTES.md");
                     match read_text(&file) {
                         Ok(text) => self.project = Some(text),
                         Err(e) => self.status = e,
                     }
+                }
+                if icon_button(ui, scanned, icon::CLIPBOARD_TEXT, "Paste AI request", self.paste.is_some()) {
+                    self.paste = match self.paste {
+                        Some(_) => None,
+                        None => Some(arboard::Clipboard::new().and_then(|mut c| c.get_text()).unwrap_or_default()),
+                    };
                 }
                 if icon_button(ui, scanned, icon::ARROWS_CLOCKWISE, "Refresh", false) {
                     self.refresh.store(true, Ordering::Relaxed);
@@ -402,6 +432,56 @@ impl eframe::App for App {
         egui::Panel::right("detail").exact_size(width * 0.7).show(ui, |ui| {
             use egui_phosphor::regular as icon;
             ui.add_space(8.0);
+            if let Some(reply) = &mut self.paste {
+                let root = std::path::Path::new(&self.path);
+                let known: Vec<&str> = self.rows.iter().map(|r| r.address.as_str()).collect();
+                let found = wanted(reply, &known);
+                let changed = |p: std::path::PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+                let built = changed(root.join(".docprog/CONTEXT.md"));
+                let picked: Vec<(&Row, String)> = self
+                    .rows
+                    .iter()
+                    .filter(|r| found.contains(&r.address.as_str()))
+                    .map(|r| {
+                        let code = std::fs::read_to_string(root.join(&r.file))
+                            .map(|t| cut_lines(&t, r.line, r.end))
+                            .unwrap_or_else(|e| e.to_string());
+                        (r, code)
+                    })
+                    .collect();
+                let mut close = false;
+                ui.horizontal(|ui| {
+                    ui.strong(format!("{} found", picked.len()));
+                    if picked.iter().any(|(r, _)| changed(root.join(&r.file)) > built) {
+                        ui.colored_label(ORANGE, icon::WARNING).on_hover_text("File changed. Refresh first");
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        close = icon_button(ui, true, icon::X, "Close", false);
+                        if icon_button(ui, !picked.is_empty(), icon::COPY, "Copy all", false) {
+                            let out: String = picked
+                                .iter()
+                                .map(|(r, code)| format!("### {}  ({}:{})\n```\n{code}\n```\n\n", r.address, r.file, r.line))
+                                .collect();
+                            ui.ctx().copy_text(out);
+                        }
+                    });
+                });
+                egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                    egui::CollapsingHeader::new("pasted reply").default_open(true).show(ui, |ui| {
+                        ui.add(egui::TextEdit::multiline(reply).desired_width(f32::INFINITY));
+                    });
+                    for (r, code) in &picked {
+                        ui.add_space(12.0);
+                        ui.strong(&r.address);
+                        ui.weak(format!("{}:{}", r.file, r.line));
+                        ui.add(egui::TextEdit::multiline(&mut code.as_str()).code_editor().desired_width(f32::INFINITY));
+                    }
+                });
+                if close {
+                    self.paste = None;
+                }
+                return;
+            }
             let selected = self.selected.as_deref();
             let Some(row) = self.rows.iter().find(|r| Some(r.address.as_str()) == selected) else {
                 return;
@@ -417,6 +497,7 @@ impl eframe::App for App {
                         }
                     }
                     if icon_button(ui, true, icon::NOTE, "Function note", false) {
+                        self.paste = None;
                         match read_notes(root) {
                             Ok(notes) => {
                                 let text = notes.get(&row.address).cloned().unwrap_or_default();
@@ -476,6 +557,7 @@ impl eframe::App for App {
         // takes what is left, about 40%
         egui::CentralPanel::default().show(ui, |ui| {
             use egui_phosphor::regular as icon;
+            
             if let Some((address, text)) = &mut self.note {
                 ui.add_space(12.0);
                 ui.weak(address.as_str());
@@ -523,6 +605,7 @@ impl eframe::App for App {
         });
 
         if let Some(address) = next {
+            self.paste = None;
             self.selected = Some(address);
         }
     }
@@ -539,6 +622,11 @@ mod tests {
     fn picks_editor_command() {
         let (program, args) = super::editor("code.desktop", std::path::Path::new("a.rs"), 7);
         assert_eq!((program, args[1].to_str()), ("code", Some("a.rs:7")));
+    }
+    #[test]
+    fn finds_wanted_functions() {
+        let found = super::wanted("Send `main` and a::b. add more", &["main", "a::b", "x::add"]);
+        assert_eq!(found, ["main", "a::b"]);
     }
     #[test]
     fn cuts_function_lines() {
