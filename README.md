@@ -35,6 +35,7 @@ A function is found when the reply has its full address, such as `user::service:
 - Watch mode (eye icon) with a notice of changed files
 - Map size shown in KB
 - **Open** in your default text editor. VS Code, VSCodium and `xed` jump to the line
+- Checks GitHub for a new version at start (download icon)
 
 ## What it reads
 
